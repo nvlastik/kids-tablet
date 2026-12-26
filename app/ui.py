@@ -10,6 +10,7 @@ W, H = 1280, 800
 TOUCH_TOP = 300
 BAR_Y = 745
 PER_PAGE = 8
+MAX_PICTURES = 24 << 20  # байт в памяти: три-четыре страницы
 BG, CARD, INK, ACCENT, WHITE = (255, 246, 224), (255, 255, 255), (52, 48, 84), (255, 140, 60), (255, 255, 255)
 COLORS = [(74, 144, 226), (255, 140, 60), (155, 100, 210), (90, 180, 90), (236, 95, 120), (245, 165, 35), (60, 175, 185), (120, 120, 200)]
 
@@ -69,11 +70,15 @@ class Thumbs:
         self.asked.discard(key)
         self.failed.pop(key, None)
         self.ready[key] = img.convert()
-        while len(self.ready) > 60:
-            self.ready.pop(next(iter(self.ready)))
+        used = sum(s.get_width() * s.get_height() * s.get_bytesize() for s in self.ready.values())
+        while used > MAX_PICTURES and len(self.ready) > 1:
+            old = self.ready.pop(next(iter(self.ready)))
+            used -= old.get_width() * old.get_height() * old.get_bytesize()
 
     def _fail(self, key):
         self.asked.discard(key)
+        if len(self.failed) > 500:
+            self.failed.clear()
         self.failed[key] = self.failed.get(key, 0) + 1
 
 

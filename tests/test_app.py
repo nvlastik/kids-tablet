@@ -22,6 +22,9 @@ class FakePlayer:
         self.calls.append((url, start)); self.n += 1
         return self.n
     def set_volume(self, v): self.vol = v
+    mem = 100
+    def memory(self): return self.mem
+    def restart(self): self.calls.append("restart"); self.mem = 100
     def stop(self): self.calls.append("stop")
     def close(self): pass
 
@@ -274,6 +277,90 @@ class Flow(Base):
         a.recent = [{"video": vids[2], "pos": 10, "duration": 300, "hero": h["name"]}]
         a.draw(); a.tap((100, 745)); self.started(vids[2]["duration"] - 1); self.end("eof")
         self.until(lambda: a.playing); self.assertEqual(a.playing["video"]["id"], vids[3]["id"])
+
+    def test_stalled_network_without_error(self):
+        a, far = self.app, time.monotonic() + kids.STALL + 1
+        a.play(self.vs[0], 30); self.loaded()
+        a.check_playback(time.monotonic()); self.assertEqual(a.player.n, 1)
+        a.check_playback(far); self.assertEqual(a.player.calls[-1], ("rt:a-2", 30))
+        a.playing["urls"] = []; self.started(100)
+        with mock.patch.object(kids.threading, "Timer", lambda t, f: mock.Mock(start=f)):
+            a.check_playback(far); self.loaded()
+        self.assertEqual(a.player.calls[-1], ("rt:a-1", 100))
+
+    def test_forgotten_pause_returns_to_menu_and_keeps_place(self):
+        a = self.app
+        a.play(self.vs[0]); self.started(80); self.ev("property-change", name="pause", data=True)
+        a.check_playback(time.monotonic() + kids.STALL + 5); self.assertIsNotNone(a.playing)
+        a.check_playback(time.monotonic() + kids.PAUSE_LIMIT + 5)
+        self.assertIsNone(a.playing); self.assertEqual((a.top["kind"], a.recent[0]["pos"]), ("home", 80))
+
+    def test_retry_continues_from_last_place(self):
+        a = self.app
+        a.play(self.vs[0], 0); self.started(140); a.playing.update(urls=[], reopened=3); self.end("error")
+        a.top["retry"](); self.loaded(); self.assertEqual(a.player.calls[-1], ("rt:a-1", 140))
+
+    def test_dead_disk_keeps_lists_and_pictures(self):
+        real, lib = net.write_atomic, sources.Library(CFG)
+        def ro(path, data):
+            if str(path).startswith(str(TMP)): raise OSError(30, "только чтение")
+            real(path, data)
+        with mock.patch.object(net, "write_atomic", ro), mock.patch.object(net, "SPARE", Path(tempfile.mkdtemp())):
+            self.assertGreater(len(lib.hero(CFG["heroes"][0])), 8)
+            with mock.patch.object(net, "fetch", return_value=b"jpg") as f:
+                self.assertEqual(sources.thumb_file("https://x/a.jpg").read_bytes(), b"jpg")
+                sources.thumb_file("https://x/a.jpg"); self.assertEqual(f.call_count, 1)
+            self.app.save_state()
+
+    def test_one_broken_screen_does_not_kill_app(self):
+        a = self.app
+        a.stack.append({"kind": "нет такого"}); a.dirty = True; a.step(1); a.step(1)
+        self.assertEqual(a.top["kind"], "home")
+        a.recent = [{"video": {"id": "rt:x"}, "pos": 1}]
+        for _ in range(8): a.dirty = True; a.step(1)
+        self.assertEqual(a.recent, []); self.assertTrue(a.running)
+
+    def test_strange_usb_names(self):
+        a, v = self.app, {"id": "usb:/x/\udcff\u200b🎄.mp4", "title": "\udcff🎄\x00", "duration": 0, "thumb": "covers/kote.jpg"}
+        a.open_list("\udcff", lambda: [v]); self.until(lambda: a.top["videos"]); a.draw()
+        a.play(v, 0, [v]); self.started(9); a.go_home(); a.load_state(); self.assertEqual(a.recent[0]["video"]["id"], v["id"]); a.draw()
+
+    def test_long_use_stays_small(self):
+        """Тысячи страниц и сотни серий: память картинок, очередь и экраны не растут."""
+        a, big = self.app, [{"id": f"rt:{i}", "title": str(i), "duration": 300, "thumb": f"http://t/{i}"} for i in range(400)]
+        pic = TMP / "pic.png"; pg.image.save(pg.Surface((400, 225)), str(pic))
+        with mock.patch.object(sources, "thumb_file", lambda u: pic):
+            for _ in range(3):
+                a.open_list("М", lambda: big); self.until(lambda: a.top["videos"])
+                for i in range(49): a.turn(1); a.draw(); a.step(1)
+                a.go_home()
+            a.play(big[0], 0, big)
+            for _ in range(150): self.started(299); a.draw(); self.end("eof")
+            self.until(lambda: not a.thumbs.asked)
+        used = sum(s.get_width() * s.get_height() * s.get_bytesize() for s in a.thumbs.ready.values())
+        self.assertLessEqual(used, ui.MAX_PICTURES); self.assertEqual(len(a.stack), 2); self.assertLessEqual(len(a.recent), 30)
+
+    def test_repeated_video_does_not_loop(self):
+        v = self.vs; self.assertEqual([x["id"] for x in sources.unique([v[0], v[1], v[0], v[2]])], ["rt:a", "rt:b", "rt:c"])
+
+    def test_swollen_player_is_renewed(self):
+        a = self.app
+        a.play(self.vs[0], 0, self.vs); self.started(299); a.player.mem = 400
+        a.check_playback(time.monotonic()); self.assertNotIn("restart", a.player.calls)  # посреди серии не мешаем
+        self.end("eof"); self.loaded(); self.assertEqual(a.player.calls[-2:], ["restart", ("rt:b-1", 0)])
+        self.started(150); a.player.mem = 700
+        with mock.patch.object(kids.threading, "Timer", lambda t, f: mock.Mock(start=f)):
+            a.check_playback(time.monotonic() + 61); self.loaded()
+        self.assertEqual(a.player.calls[-2:], ["restart", ("rt:b-1", 150)])
+
+    def test_resumes_itself_when_network_returns(self):
+        a, t = self.app, time.monotonic()
+        a.play(self.vs[0]); self.started(140); a.playing.update(urls=[], reopened=3); self.end("error")
+        a.check_playback(t + 5); self.assertIsNone(a.playing)
+        with mock.patch.object(sources.Library, "streams", side_effect=OSError):
+            for i in range(1, 60): a.check_playback(t + 25 * i + 1e4 * i); self.until(lambda: a.playing is None)
+        self.assertEqual(a.retries, kids.RETRY_TIMES); self.assertEqual(len(a.stack), 2)
+        a.retries = 0; a.check_playback(t + 1e7); self.loaded(); self.assertEqual(a.player.calls[-1], ("rt:a-1", 140))
 
     def test_mpv_crash_recovers(self):
         a = self.app

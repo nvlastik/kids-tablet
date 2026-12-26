@@ -5,6 +5,8 @@ from pathlib import Path
 from net import UA
 
 HERE = Path(__file__).resolve().parent
+# Без этого glibc раздаёт память двум десяткам потоков кусками и не возвращает: +6 МБ в минуту при показе подряд.
+MALLOC = {"MALLOC_ARENA_MAX": "1", "MALLOC_MMAP_THRESHOLD_": "65536", "MALLOC_TRIM_THRESHOLD_": "131072"}
 
 
 class Player:
@@ -19,12 +21,14 @@ class Player:
     def start(self):
         args = ["mpv", "--no-config", "--idle=yes", "--force-window=no", "--fs", "--vo=gpu", "--gpu-api=opengl",
                 "--hwdec=vaapi", "--ao=alsa", "--osc=no", "--input-default-bindings=no", "--osd-level=0",
-                "--volume=45", f"--user-agent={UA}", "--stop-screensaver=no", "--volume-max=100", "--cache=yes", "--cache-secs=90", "--demuxer-max-bytes=48MiB",
-                "--demuxer-max-back-bytes=16MiB", "--network-timeout=10", "--ytdl=no", "--no-terminal",
+                "--volume=45", f"--user-agent={UA}", "--stop-screensaver=no", "--volume-max=100", "--cache=yes", "--cache-secs=90", "--demuxer-max-bytes=32MiB",
+                "--demuxer-max-back-bytes=8MiB", "--network-timeout=10", "--ytdl=no", "--no-terminal",
                 "--cursor-autohide=always", f"--script={HERE / 'controls.lua'}", f"--input-ipc-server={self.path}"]
         if self.audio_device:
             args.append(f"--audio-device={self.audio_device}")
-        self.proc = subprocess.Popen(args, stdin=subprocess.DEVNULL)
+        if self.sock:
+            self.sock.close()
+        self.proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, env={**os.environ, **MALLOC})
         for _ in range(100):
             s = socket.socket(socket.AF_UNIX)
             try:
@@ -41,6 +45,7 @@ class Player:
         threading.Thread(target=self._read, args=(s,), daemon=True).start()
         self.command("observe_property", 1, "time-pos")
         self.command("observe_property", 2, "duration")
+        self.command("observe_property", 3, "pause")
 
     def alive(self):
         return self.proc is not None and self.proc.poll() is None
@@ -81,6 +86,23 @@ class Player:
         except (OSError, ValueError):
             pass
         self.on_event({"event": "player-gone"})
+
+    def memory(self):
+        """Сколько памяти занимает mpv, МБ."""
+        try:
+            with open(f"/proc/{self.proc.pid}/status") as f:
+                return next(int(line.split()[1]) for line in f if line.startswith("VmRSS")) // 1024
+        except (OSError, AttributeError, StopIteration, ValueError):
+            return 0
+
+    def restart(self):
+        self.proc.terminate()
+        try:
+            self.proc.wait(3)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait()
+        self.start()
 
     def close(self):
         if self.alive():

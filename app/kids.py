@@ -1,5 +1,5 @@
 """Детская оболочка: картинки вместо меню, никакого браузера."""
-import json, os, queue, subprocess, sys, threading, time
+import json, os, queue, subprocess, sys, threading, time, traceback
 
 os.environ.setdefault("SDL_VIDEO_MINIMIZE_ON_FOCUS_LOSS", "0")
 os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
@@ -15,6 +15,11 @@ EXIT_TO_CONSOLE = 42  # session.sh выходит только с этим ко�
 LETTERS = ["йцукенгшщзх", "фывапролджэ", "ячсмитьбюъё"]
 STATE = DATA / "state.json"
 IDLE_SCREEN_OFF = 15 * 60
+PAUSE_LIMIT = 15 * 60  # забытая пауза: запоминаем место и выходим в меню, там экран погаснет
+STALL = 45  # столько секунд без движения - связь зависла, даже если ошибки нет
+PLAYER_HEAVY, PLAYER_LIMIT = 330, 600  # МБ: перезапуск mpv между сериями и посреди очень длинного ролика
+RETRY_EVERY, RETRY_TIMES = 20, 30  # после обрыва сети пробуем сами 10 минут
+FRESH_START = 24 * 3600  # раз в сутки, когда никто не смотрит, перезапускаемся начисто
 DEBUG = bool(os.environ.get("KIDS_DEBUG"))
 
 
@@ -119,8 +124,14 @@ class App(Canvas, ParentScreens):
                 print("обновление:", repr(e)[:200], file=sys.stderr)
                 pause = 3600
             time.sleep(pause)
+            try:
+                sources.prune()  # планшет может не выключаться месяцами
+            except OSError as e:
+                print("кэш:", repr(e), file=sys.stderr)
 
     update_ready = False
+    troubles = []
+    retry_at, retries, memory_at = 0, 0, 0
     entry = None
 
     # --- состояние ---
@@ -147,7 +158,7 @@ class App(Canvas, ParentScreens):
     def save_state(self):
         data = {"recent": self.recent[:30], "volume": self.volume, "settings": self.settings}
         try:
-            net.write_atomic(STATE, json.dumps(data, ensure_ascii=False).encode())
+            net.write_atomic(STATE, json.dumps(data).encode())
         except OSError as e:  # полный или сломанный диск не должен мешать смотреть
             print("не сохранилось:", repr(e), file=sys.stderr)
 
@@ -215,10 +226,12 @@ class App(Canvas, ParentScreens):
         def done(videos):
             if token == self.token:
                 scr["videos"] = videos
+                self.retries = 0
 
         def failed():
             if token == self.token:
                 scr["error"] = True
+                self.retry_at = time.monotonic() + RETRY_EVERY
         self.background(load, done, failed)
 
     def open_hero(self, h):
@@ -245,7 +258,7 @@ class App(Canvas, ParentScreens):
         self.stack.append(scr)
         self.dirty = True
         self.playing = {"video": video, "pos": 0, "start": pos, "urls": [], "duration": video["duration"], "queue": queue_,
-                        "hero": hero, "started": False, "token": token, "saved": time.monotonic(), "reopened": 0, "auto": auto}
+                        "hero": hero, "started": False, "token": token, "paused": False, "alive": time.monotonic(), "saved": time.monotonic(), "reopened": 0, "auto": auto}
         self.open_streams()
 
     def open_streams(self):
@@ -254,6 +267,8 @@ class App(Canvas, ParentScreens):
 
         def done(urls):
             if self.playing is p:
+                if p["reopened"] > 1:  # связь рвётся повторно: берём качество пониже
+                    urls = urls[2:] or urls
                 p["urls"], p["opened"] = urls[1:4], True
                 self.load(p, urls[0])
 
@@ -263,7 +278,15 @@ class App(Canvas, ParentScreens):
         self.background(lambda: self.api.streams(p["video"]["id"]), done, failed)
 
     def load(self, p, url):
+        if self.player.memory() > PLAYER_HEAVY:
+            self.renew_player()
+        p["alive"] = time.monotonic()
         p["entry"], p["load"] = None, self.player.play(url, p["pos"] or p["start"])
+
+    def renew_player(self):
+        print("плеер занял", self.player.memory(), "МБ, перезапускаю", file=sys.stderr)
+        self.player.restart()
+        self.player.set_volume(self.volume)
 
     def on_player(self, m):
         p, ev = self.playing, m.get("event")
@@ -296,17 +319,23 @@ class App(Canvas, ParentScreens):
         if ev == "playback-restart" and not p["started"]:
             p["started"] = True
             p["auto"] = 0
+            self.retries = 0
+            p["alive"] = time.monotonic()
             self.blanking(False)
             log("video started")
         elif ev == "property-change" and m.get("name") == "duration" and m.get("data"):
             p["duration"] = m["data"]
         elif ev == "property-change" and m.get("name") == "time-pos" and m.get("data"):
             p["pos"] = m["data"]
+            p["alive"] = time.monotonic()
             if time.monotonic() - p["saved"] > 20:
                 p["saved"] = time.monotonic()
                 self.remember()
             if p["reopened"] and p["pos"] > p["reopened_pos"] + 60:
                 p["reopened"] = 0
+        elif ev == "property-change" and m.get("name") == "pause":
+            p["paused"] = bool(m.get("data"))
+            p["alive"] = time.monotonic()
         elif ev == "end-file":
             self.on_end(p, m.get("reason"))
 
@@ -340,8 +369,12 @@ class App(Canvas, ParentScreens):
             return self.next_episode(p, failed=True)
         self.playing = None
         self.blanking(True)
-        if self.top["kind"] == "loading":
+        if self.top["kind"] == "loading":  # «ещё раз» продолжит с того места, где оборвалось
+            at = p["pos"] or p["start"]
             self.top["error"] = True
+            self.retry_at = time.monotonic() + RETRY_EVERY
+            self.top["retry"] = lambda: (self.stack.pop(), self.play(p["video"], at, p["queue"], p["hero"]))
+        self.player.stop()
         self.dirty = True
 
     def finish(self):
@@ -532,6 +565,7 @@ class App(Canvas, ParentScreens):
 
     def tap(self, pos):
         log(f"tap {pos}")
+        self.retries = 0
         for rect, fn in reversed(self.buttons):
             if rect.collidepoint(pos):
                 fn()
@@ -569,8 +603,42 @@ class App(Canvas, ParentScreens):
         else:
             self.dirty = was or e.type in (pygame.WINDOWEXPOSED, pygame.WINDOWFOCUSGAINED)
 
+    def check_playback(self, now):
+        p = self.playing
+        s = self.top
+        if s.get("error") and now > self.retry_at and self.retries < RETRY_TIMES and not s.get("video", {}).get("id", "").startswith("usb:"):
+            self.retries += 1
+            self.retry_at = now + RETRY_EVERY
+            self.dirty = True
+            s["retry"]()
+            return
+        if p and p["started"] and p["opened"] and now > self.memory_at:
+            self.memory_at = now + 60
+            if self.player.memory() > PLAYER_LIMIT:
+                self.renew_player()
+                self.reopen()
+                return
+        if not p or not p["opened"]:
+            return
+        still = now - p["alive"]
+        if p["paused"]:
+            if still > PAUSE_LIMIT:
+                self.player.stop()
+                self.finish()
+        elif still > STALL:
+            print("связь зависла", p["video"]["id"], file=sys.stderr)
+            if p["started"]:
+                self.reopen()
+            elif p["urls"]:
+                self.load(p, p["urls"].pop(0))
+            else:
+                self.play_failed()
+
     def housekeeping(self):
         now = time.monotonic()
+        self.check_playback(now)
+        if now - self.started_at > FRESH_START and not self.playing and now - self.last_touch > 3600:
+            self.running = False
         if not self.healthy and now - self.started_at > 45:
             self.healthy = True
             updater.mark_good()
@@ -593,14 +661,28 @@ class App(Canvas, ParentScreens):
         except queue.Empty:
             pass
         for fn, redraw in jobs:
-            fn()
+            self.guard(fn)
             self.dirty |= redraw
         for e in pygame.event.get():
-            self.handle(e)
-        self.housekeeping()
+            self.guard(lambda: self.handle(e))
+        self.guard(self.housekeeping)
         if self.dirty and self.running:
             self.dirty = False
-            self.draw()
+            self.guard(self.draw)
+
+    def guard(self, fn):
+        """Ошибка на одном экране возвращает на главный, а не роняет всё; повторная подряд - чистый перезапуск."""
+        try:
+            fn()
+        except Exception:
+            traceback.print_exc()
+            now = time.monotonic()
+            self.troubles = [t for t in self.troubles if now - t < 20] + [now]
+            if len(self.troubles) == 3:
+                self.recent = []  # возможно, дело в сохранённом ролике
+            if len(self.troubles) > 5:
+                raise
+            self.go_home()
 
     def run(self):
         try:

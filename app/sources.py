@@ -6,7 +6,7 @@ import hashlib, html, json, os, re, subprocess, threading, time, urllib.parse
 from pathlib import Path
 
 import net
-from net import CACHE, write_atomic
+from net import CACHE, write_cache
 
 KIDS_CATEGORIES = {7, 42}  # Rutube: «Мультфильмы», «Детям»
 SEARCH_TTL = 6 * 3600
@@ -89,7 +89,7 @@ def vk_query(query):
     payload = vk_call(act="search_video", q=query, offset=0)
     rows = next(x["list"] for x in payload if isinstance(x, dict) and "list" in x)
     return [{"owner": r[0], "id": f"{r[0]}_{r[1]}", "thumb": r[2], "title": html.unescape(r[3]), "duration": seconds(r[5])}
-            for r in rows if len(r) > 5]
+            for r in rows if len(r) > 5 and isinstance(r[3], str) and isinstance(r[2], str)]
 
 
 def vk_slim(v):
@@ -107,6 +107,12 @@ def vk_streams(vid, max_height):
 
 
 # --- всё вместе ---
+def unique(videos):
+    """Повтор в списке зациклил бы показ серий подряд."""
+    seen = set()
+    return [v for v in videos if not (v["id"] in seen or seen.add(v["id"]))]
+
+
 class Library:
     def __init__(self, config):
         self.max_age = config["max_age"]
@@ -146,7 +152,10 @@ class Library:
     def _refresh(source, query, path):
         rows = {"rt": rt_query, "vk": vk_query}[source](query)
         if rows:  # пустой ответ не затирает рабочий список
-            write_atomic(path, json.dumps(rows, ensure_ascii=False).encode())
+            try:
+                write_cache(path, json.dumps(rows).encode())
+            except OSError:
+                pass
         return rows
 
     def _hero_rt(self, h):
@@ -172,7 +181,7 @@ class Library:
                 error = e
                 continue
             if videos:
-                return videos
+                return unique(videos)
         if error:
             raise error
         return []
@@ -256,7 +265,10 @@ def thumb_file(url):
         return usb_thumb(Path(url[4:]))
     path = CACHE / "thumbs" / (hashlib.sha1(thumb_key(url).encode()).hexdigest() + ".jpg")
     if not path.exists():
-        write_atomic(path, net.fetch(url + "?width=400" if "rtbcdn.ru" in url and "?" not in url else url, limit=3 << 20))
+        spare = net.SPARE / path.name
+        if spare.exists():
+            return spare
+        return write_cache(path, net.fetch(url + "?width=400" if "rtbcdn.ru" in url and "?" not in url else url, limit=3 << 20))
     return path
 
 
@@ -281,7 +293,7 @@ def usb_thumb(src):
     return path
 
 
-def prune(keep_thumbs=600, keep_lists=200):
+def prune(keep_thumbs=1500, keep_lists=200):
     for sub, keep in (("thumbs", keep_thumbs), ("search", keep_lists)):
         files = []
         for p in (CACHE / sub).glob("*"):
@@ -290,4 +302,10 @@ def prune(keep_thumbs=600, keep_lists=200):
             except OSError:
                 pass
         for _, p in sorted(files, reverse=True, key=lambda f: f[0])[keep:]:
-            p.unlink(missing_ok=True)
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                return
+    spare = sorted(net.SPARE.glob("*"), key=lambda p: p.stat().st_mtime) if net.SPARE.exists() else []
+    for p in spare[:-300]:
+        p.unlink(missing_ok=True)

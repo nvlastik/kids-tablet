@@ -36,3 +36,17 @@ def write_atomic(path, data):
         tmp.replace(path)
     finally:
         tmp.unlink(missing_ok=True)
+
+
+SPARE = Path("/tmp/kids-cache")
+
+
+def write_cache(path, data):
+    """Кэш не обязателен: если раздел данных заполнен или стал только для чтения, работаем через память."""
+    try:
+        write_atomic(path, data)
+        return path
+    except OSError:
+        spare = SPARE / path.name
+        write_atomic(spare, data)
+        return spare
