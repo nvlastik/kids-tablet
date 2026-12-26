@@ -1,0 +1,22 @@
+{
+  "max_age": 6,
+  "max_height": 720,
+  "update_url": "https://raw.githubusercontent.com/nvlastik/kids-tablet/main/release",
+  "blocked_channels": [],
+  "heroes": [
+    {"name": "Синий трактор", "query": "Синий трактор", "rutube": [646001], "vk": [-85859225], "cover": "covers/traktor.jpg"},
+    {"name": "Фиксики", "query": "Фиксики", "rutube": [23501281], "vk": [-24806617], "cover": "covers/fiksiki.jpg"},
+    {"name": "Лунтик", "query": "Лунтик", "rutube": [82562551], "vk": [-49620997], "cover": "covers/luntik.jpg"},
+    {"name": "Ми-ми-мишки", "query": "Ми-ми-мишки", "rutube": [81859887], "cover": "covers/mimimishki.jpg"},
+    {"name": "Кошечки-собачки", "query": "Кошечки-Собачки", "rutube": [81860132], "cover": "covers/koshechki.jpg"},
+    {"name": "Оранжевая корова", "query": "Оранжевая корова", "rutube": [12056], "cover": "covers/korova.jpg"},
+    {"name": "Кукутики", "query": "Кукутики", "rutube": [31166626], "cover": "covers/kukutiki.jpg"},
+    {"name": "Котёнок Котэ", "query": "Котёнок Котэ", "rutube": [31168197], "cover": "covers/kote.jpg"},
+    {"name": "Маша и Медведь", "query": "Маша и Медведь", "vk": [-22277933], "cover": "covers/masha.jpg"},
+    {"name": "Три кота", "query": "Три кота", "vk": [-113218548], "cover": "covers/trikota.jpg"},
+    {"name": "Смешарики", "query": "Смешарики", "vk": [-21665793], "cover": "covers/smeshariki.jpg"},
+    {"name": "Малышарики", "query": "Малышарики", "vk": [-106614704], "cover": "covers/malyshariki.jpg"},
+    {"name": "Барбоскины", "query": "Барбоскины", "vk": [-61911646], "cover": "covers/barboskiny.jpg"},
+    {"name": "Простоквашино", "query": "Простоквашино", "vk": [-73154028], "title_has": "простоквашино", "cover": "covers/prostokvashino.jpg"}
+  ]
+}

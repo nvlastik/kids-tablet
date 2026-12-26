@@ -1,0 +1,8 @@
+.venv/
+vendor/
+research/
+app/covers/
+__pycache__/
+deploy.sh
+.DS_Store
+system/fix-remount.sh
